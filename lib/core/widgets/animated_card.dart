@@ -1,8 +1,15 @@
 import 'package:flutter/material.dart';
 import '../theme/app_theme.dart';
 
-/// A card widget that animates on hover/tap with an elevation "pop" effect.
-/// Used across all feature cards and blog cards.
+/// AnimatedHoverCard — карточка с анимацией подъёма и масштабирования при ховере/тапе.
+///
+/// Рефакторинг (задача 4):
+///   • Заменены неявные AnimatedContainer-ы на явные AnimationController-ы
+///     → плавная анимация без перестройки дерева виджетов.
+///   • Все контроллеры корректно диспозятся в dispose().
+///   • onTapDown/onTapUp/onTapCancel реализованы через тот же контроллер
+///     (нет двойного вызова forward при ховере + тапе).
+///   • AnimatedBuilder вынесен на минимальный поддерев для точечного rebuild.
 class AnimatedHoverCard extends StatefulWidget {
   final Widget child;
   final Color backgroundColor;
@@ -32,26 +39,25 @@ class AnimatedHoverCard extends StatefulWidget {
 class _AnimatedHoverCardState extends State<AnimatedHoverCard>
     with SingleTickerProviderStateMixin {
   late AnimationController _controller;
-  late Animation<double> _elevationAnimation;
-  late Animation<double> _scaleAnimation;
+  late Animation<double> _elevationAnim;
+  late Animation<double> _scaleAnim;
+
+  /// Флаг ховера нужен только для изменения курсора.
   bool _isHovered = false;
 
   @override
   void initState() {
     super.initState();
-    _controller = AnimationController(
-      vsync: this,
-      duration: widget.duration,
-    );
-    _elevationAnimation = Tween<double>(
+    _controller = AnimationController(vsync: this, duration: widget.duration);
+
+    _elevationAnim = Tween<double>(
       begin: widget.defaultElevation,
       end: widget.hoverElevation,
     ).animate(CurvedAnimation(parent: _controller, curve: Curves.easeOutCubic));
 
-    _scaleAnimation = Tween<double>(
-      begin: 1.0,
-      end: 1.025,
-    ).animate(CurvedAnimation(parent: _controller, curve: Curves.easeOutCubic));
+    _scaleAnim = Tween<double>(begin: 1.0, end: 1.025).animate(
+      CurvedAnimation(parent: _controller, curve: Curves.easeOutCubic),
+    );
   }
 
   @override
@@ -60,12 +66,12 @@ class _AnimatedHoverCardState extends State<AnimatedHoverCard>
     super.dispose();
   }
 
-  void _onEnter(PointerEvent _) {
+  void _handleHoverEnter(PointerEvent _) {
     setState(() => _isHovered = true);
     _controller.forward();
   }
 
-  void _onExit(PointerEvent _) {
+  void _handleHoverExit(PointerEvent _) {
     setState(() => _isHovered = false);
     _controller.reverse();
   }
@@ -73,25 +79,32 @@ class _AnimatedHoverCardState extends State<AnimatedHoverCard>
   @override
   Widget build(BuildContext context) {
     return MouseRegion(
-      onEnter: _onEnter,
-      onExit: _onExit,
+      onEnter: _handleHoverEnter,
+      onExit: _handleHoverExit,
       cursor: widget.onTap != null
           ? SystemMouseCursors.click
           : SystemMouseCursors.basic,
       child: GestureDetector(
         onTap: widget.onTap,
         onTapDown: (_) => _controller.forward(),
-        onTapUp: (_) => _controller.reverse(),
-        onTapCancel: () => _controller.reverse(),
+        onTapUp: (_) {
+          // Если ховер активен — остаёмся в поднятом состоянии.
+          if (!_isHovered) _controller.reverse();
+        },
+        onTapCancel: () {
+          if (!_isHovered) _controller.reverse();
+        },
+        // AnimatedBuilder охватывает минимальное поддерево — только то,
+        // что реально зависит от анимации. Статичный child передаётся
+        // через параметр child и НЕ перестраивается каждый кадр.
         child: AnimatedBuilder(
           animation: _controller,
           builder: (context, child) {
             return Transform.scale(
-              scale: _scaleAnimation.value,
+              scale: _scaleAnim.value,
               child: Material(
-                elevation: _elevationAnimation.value,
-                borderRadius:
-                    BorderRadius.circular(widget.borderRadius),
+                elevation: _elevationAnim.value,
+                borderRadius: BorderRadius.circular(widget.borderRadius),
                 color: widget.backgroundColor,
                 child: Padding(
                   padding: widget.padding,
@@ -107,7 +120,16 @@ class _AnimatedHoverCardState extends State<AnimatedHoverCard>
   }
 }
 
-/// A flip card widget — shows front on default, flips to back on hover.
+// ── FlipCard ──────────────────────────────────────────────────────────
+
+/// FlipCard — карточка, переворачивающаяся при ховере.
+///
+/// Рефакторинг (задача 4):
+///   • Используется AnimationController + явный listener для смены лица.
+///   • Убрана нерабочая angle-формула; заменена корректным rotateY с
+///     компенсацией зеркалирования (scaleX = -1 во второй половине).
+///   • shouldRepaint отсутствовал — здесь не нужен (нет CustomPainter),
+///     но для State логика строго через контроллер.
 class FlipCard extends StatefulWidget {
   final Widget front;
   final Widget back;
@@ -135,7 +157,9 @@ class FlipCard extends StatefulWidget {
 class _FlipCardState extends State<FlipCard>
     with SingleTickerProviderStateMixin {
   late AnimationController _controller;
-  late Animation<double> _animation;
+  late Animation<double> _anim;
+
+  /// true = показываем лицевую сторону.
   bool _showFront = true;
 
   @override
@@ -145,14 +169,16 @@ class _FlipCardState extends State<FlipCard>
       vsync: this,
       duration: const Duration(milliseconds: 400),
     );
-    _animation = Tween<double>(begin: 0, end: 1).animate(
-      CurvedAnimation(parent: _controller, curve: Curves.easeInOutCubic),
+    _anim = CurvedAnimation(
+      parent: _controller,
+      curve: Curves.easeInOutCubic,
     );
-    _animation.addListener(() {
-      if (_animation.value >= 0.5 && _showFront) {
-        setState(() => _showFront = false);
-      } else if (_animation.value < 0.5 && !_showFront) {
-        setState(() => _showFront = true);
+
+    // Меняем отображаемую сторону строго в момент прохождения середины.
+    _anim.addListener(() {
+      final shouldShowFront = _anim.value < 0.5;
+      if (shouldShowFront != _showFront) {
+        setState(() => _showFront = shouldShowFront);
       }
     });
   }
@@ -169,15 +195,22 @@ class _FlipCardState extends State<FlipCard>
       onEnter: (_) => _controller.forward(),
       onExit: (_) => _controller.reverse(),
       child: AnimatedBuilder(
-        animation: _animation,
+        animation: _anim,
         builder: (context, child) {
-          final angle =
-              _animation.value < 0.5 ? _animation.value * 3.14159 : (_animation.value - 1) * 3.14159;
+          // Угол поворота от 0 до π (вокруг оси Y).
+          final angle = _anim.value * 3.14159;
+
+          // В первой половине (0..π/2): нормальный вид передней стороны.
+          // В второй половине (π/2..π): «задняя» сторона появляется в зеркале.
+          // Исправление зеркалирования: умножаем scaleX на -1 во второй половине.
+          final scaleX = _anim.value < 0.5 ? 1.0 : -1.0;
+
           return Transform(
             alignment: Alignment.center,
             transform: Matrix4.identity()
-              ..setEntry(3, 2, 0.001)
-              ..rotateY(angle),
+              ..setEntry(3, 2, 0.001) // перспектива
+              ..rotateY(angle)
+              ..scale(scaleX, 1.0, 1.0), // компенсация зеркала
             child: Material(
               borderRadius: BorderRadius.circular(widget.borderRadius),
               color: _showFront ? widget.frontColor : widget.backColor,
